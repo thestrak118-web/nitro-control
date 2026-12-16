@@ -27,6 +27,7 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QColorDialog,
     QComboBox,
     QFrame,
@@ -71,6 +72,26 @@ CPU_SHOW_S = 5      # gauge: 5 s median
 CPU_ALERT_S = 15    # ogohlantirish: 15 s ning yarmidan ko'pi issiq bo'lsa
 CPU_WARM_C = 80     # "issiq" (to'q sariq)
 CPU_HOT_C = 90      # "juda issiq" (qizil) + fan 100%
+
+# Diskret GPU (NVIDIA). Fan nbfc'da CPU haroratiga qaraydi — o'yinda GPU qizib,
+# CPU salqin bo'lsa fan sekin qoladi. Shuning uchun AUTO rejimda GPU ham kuzatiladi.
+# dGPU bo'sh turganda uxlaydi (RTD3); uni uyg'otmaslik uchun faqat allaqachon
+# uyg'oq bo'lsa va GPU_POLL_S da bir marta so'raladi.
+GPU_POLL_S = 10
+GPU_ALERT_S = 25    # so'nggi 25 s dagi barcha o'lchovlar (≥2 ta) issiq bo'lsa
+GPU_WARM_C = 80
+GPU_HOT_C = 87      # RTX 30xx noutbuk: 87°C — chegara harorat; AUTO rejimda fan 100%
+
+# power-profiles-daemon: (nom, yorliq, izoh, belgilangan rang)
+POWER_PROFILES = (
+    ("power-saver", "TEJAMKOR", "Kam quvvat: salqin va jim, batareya uzoqroq", ACCENT),
+    ("balanced", "MUVOZANAT", "Kundalik ish uchun", ACCENT2),
+    ("performance", "UNUMDOR", "To'liq turbo: tezroq, lekin issiqroq va fan ko'proq ishlaydi", WARN),
+)
+PPD_NAMES = (
+    ("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles"),
+    ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles"),
+)
 
 DEV_DYN = "/dev/acer-gkbbl-0"
 DEV_STATIC = "/dev/acer-gkbbl-static-0"
@@ -140,6 +161,11 @@ class Status:
     disk_used_gb: Optional[float] = None
     disk_total_gb: Optional[float] = None
     displays: List[Tuple[str, str, str, str]] = field(default_factory=list)
+    gpu_state: str = "none"          # none | sleep | on
+    gpu_temp: Optional[float] = None
+    gpu_power: Optional[float] = None
+    gpu_ts: float = 0.0              # o'lchov vaqti (monotonic) — yangi o'lchovni ajratish uchun
+    power_profile: str = ""          # "" — power-profiles-daemon yo'q
 
 
 def parse_nbfc_status(text: str) -> List[FanInfo]:
@@ -315,6 +341,100 @@ def parse_disk() -> tuple[Optional[float], Optional[float], Optional[float]]:
     return pct, used / (1024 ** 3), total / (1024 ** 3)
 
 
+_gpu_dev: List[Optional[Path]] = []
+_gpu_cache = {"ts": 0.0, "temp": None, "power": None}
+
+
+def find_nvidia_gpu() -> Optional[Path]:
+    """Birinchi NVIDIA displey qurilmasi (/sys/bus/pci/devices/...) — bir marta qidiriladi."""
+    if not _gpu_dev:
+        found = None
+        for dev in sorted(Path("/sys/bus/pci/devices").glob("*")):
+            try:
+                if (dev / "vendor").read_text().strip() == "0x10de" and \
+                        (dev / "class").read_text().strip().startswith("0x03"):
+                    found = dev
+                    break
+            except OSError:
+                continue
+        _gpu_dev.append(found)
+    return _gpu_dev[0]
+
+
+def _num(text: str) -> Optional[float]:
+    try:
+        return float(text.strip())
+    except ValueError:
+        return None   # "[N/A]", "[Not Supported]"
+
+
+def read_gpu(now: Optional[float] = None) -> Tuple[str, Optional[float], Optional[float], float]:
+    """(holat, °C, W, o'lchov vaqti). Uxlayotgan dGPU'ni HECH QACHON uyg'otmaydi.
+
+    runtime_status — sysfs fayli, o'qish GPU'ga tegmaydi. nvidia-smi faqat GPU
+    allaqachon uyg'oq bo'lsa va GPU_POLL_S da bir marta chaqiriladi: tez-tez
+    so'rash uni uxlashga qo'ymay, batareyani yeb qo'yardi.
+    """
+    dev = find_nvidia_gpu()
+    if dev is None or not shutil.which("nvidia-smi"):
+        return "none", None, None, 0.0
+    try:
+        rs = (dev / "power" / "runtime_status").read_text().strip()
+    except OSError:
+        rs = "unsupported"            # runtime PM yo'q — GPU doim yoqiq
+    if rs not in ("active", "unsupported"):
+        _gpu_cache.update(ts=0.0, temp=None, power=None)
+        return "sleep", None, None, 0.0
+    now = time.monotonic() if now is None else now
+    if not _gpu_cache["ts"] or now - _gpu_cache["ts"] >= GPU_POLL_S:
+        temp = power = None
+        try:
+            out = run_cmd(["nvidia-smi", "--query-gpu=temperature.gpu,power.draw",
+                           "--format=csv,noheader,nounits"], timeout=4).stdout
+            parts = out.strip().splitlines()[0].split(",")
+            temp, power = _num(parts[0]), _num(parts[1]) if len(parts) > 1 else None
+        except Exception:
+            pass
+        _gpu_cache.update(ts=now, temp=temp, power=power)
+    return "on", _gpu_cache["temp"], _gpu_cache["power"], _gpu_cache["ts"]
+
+
+def get_power_profile() -> str:
+    """Joriy quvvat rejimi (D-Bus, ~3 ms); power-profiles-daemon yo'q bo'lsa ""."""
+    if not shutil.which("gdbus"):
+        return ""
+    for dest, path in PPD_NAMES:
+        try:
+            p = run_cmd(["gdbus", "call", "--system", "--dest", dest, "--object-path", path,
+                         "--method", "org.freedesktop.DBus.Properties.Get", dest, "ActiveProfile"],
+                        timeout=3)
+        except Exception:
+            continue
+        m = re.search(r"'([a-z-]+)'", p.stdout)
+        if p.returncode == 0 and m:
+            return m.group(1)
+    return ""
+
+
+def set_power_profile(name: str) -> Tuple[bool, str]:
+    """Faol sessiyada parolsiz (polkit: allow_active)."""
+    err = "power-profiles-daemon topilmadi"
+    if shutil.which("powerprofilesctl"):
+        p = run_cmd(["powerprofilesctl", "set", name], timeout=8)
+        if p.returncode == 0:
+            return True, ""
+        err = (p.stderr or p.stdout).strip() or err
+    if shutil.which("gdbus"):
+        for dest, path in PPD_NAMES:
+            p = run_cmd(["gdbus", "call", "--system", "--dest", dest, "--object-path", path,
+                         "--method", "org.freedesktop.DBus.Properties.Set", dest, "ActiveProfile",
+                         f"<'{name}'>"], timeout=8)
+            if p.returncode == 0:
+                return True, ""
+            err = (p.stderr or p.stdout).strip() or err
+    return False, err
+
+
 def fetch_status() -> Status:
     st = Status()
     st.rgb_ok = os.path.exists(DEV_DYN)
@@ -327,6 +447,8 @@ def fetch_status() -> Status:
     (st.mem_percent, st.mem_used_gb, st.mem_total_gb,
      st.swap_percent, st.swap_used_gb, st.swap_total_gb) = parse_memory()
     st.zram_percent, st.zram_used_gb, st.zram_total_gb, st.zram_ratio = parse_zram()
+    st.gpu_state, st.gpu_temp, st.gpu_power, st.gpu_ts = read_gpu()
+    st.power_profile = get_power_profile()
 
     if not shutil.which("nbfc"):
         st.error = "nbfc topilmadi. Terminal: sudo nitro-fan install-nbfc"
@@ -567,17 +689,19 @@ class GaugeWidget(QWidget):
         self.hot_at = hot_at
         self.value = 0.0
         self.subtitle = ""
+        self.text = None          # berilsa raqam o'rniga ko'rsatiladi (masalan "—")
         self.setMinimumSize(140, 150)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-    def set_value(self, value: float, subtitle: str = ""):
+    def set_value(self, value: float, subtitle: str = "", text: Optional[str] = None):
         value = max(0.0, float(value))
         # Ko'rinadigan narsa o'zgarmasa qayta chizmaymiz (har soniyada 4 gauge).
-        if round(value) == round(self.value) and subtitle == self.subtitle:
+        if round(value) == round(self.value) and subtitle == self.subtitle and text == self.text:
             self.value = value
             return
         self.value = value
         self.subtitle = subtitle
+        self.text = text
         self.update()
 
     def _color_for(self, ratio: float) -> QColor:
@@ -601,7 +725,7 @@ class GaugeWidget(QWidget):
         cx, cy = w / 2, (h - 10) / 2
         radius = side / 2 - 10
         ratio = min(1.0, self.value / self.max_val) if self.max_val else 0
-        color = self._color_for(ratio)
+        color = self._color_for(ratio) if self.text is None else QColor(MUTED)
 
         pen = QPen(QColor(TRACK), 10, Qt.SolidLine, Qt.RoundCap)
         p.setPen(pen)
@@ -626,7 +750,8 @@ class GaugeWidget(QWidget):
         p.setPen(QColor(TEXT))
         font = QFont("Sans Serif", 17, QFont.Bold)
         p.setFont(font)
-        p.drawText(rect.adjusted(0, 8, 0, 0), Qt.AlignCenter, f"{self.value:.0f}{self.unit}")
+        label = self.text if self.text is not None else f"{self.value:.0f}{self.unit}"
+        p.drawText(rect.adjusted(0, 8, 0, 0), Qt.AlignCenter, label)
 
         p.setPen(QColor(MUTED))
         p.setFont(QFont("Sans Serif", 9))
@@ -725,6 +850,35 @@ class HistoryChart(QWidget):
         p.drawText(QRectF(left, 2, pw, 16), Qt.AlignRight | Qt.AlignVCenter, "so'nggi 3 daqiqa")
 
 
+_ARROW_PNG: List[str] = []
+
+
+def arrow_png() -> str:
+    """Ro'yxat (QComboBox) strelkasi — QSS faqat rasm qabul qiladi; bir marta chiziladi."""
+    if not _ARROW_PNG:
+        import atexit
+        import tempfile
+        fd, path = tempfile.mkstemp(prefix="nitro-control-", suffix=".png")
+        os.close(fd)
+        pm = QPixmap(20, 12)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(MUTED))
+        tri = QPainterPath()
+        tri.moveTo(1, 1)
+        tri.lineTo(19, 1)
+        tri.lineTo(10, 11)
+        tri.closeSubpath()
+        p.drawPath(tri)
+        p.end()
+        pm.save(path, "PNG")
+        atexit.register(lambda: os.path.exists(path) and os.remove(path))
+        _ARROW_PNG.append(path)
+    return _ARROW_PNG[0]
+
+
 class Card(QFrame):
     # QGraphicsDropShadowEffect ataylab ishlatilmaydi: u ichidagi har bir
     # o'zgarishda (gauge yangilanishi) butun kartani offscreen chizib blur
@@ -774,6 +928,7 @@ class NitroFanWindow(QMainWindow):
         # Holat qatoriga ogohlantirish yozgan bo'lsak — sovigach uni almashtiramiz.
         self._alert_status = ""
         self._cpu_hist: deque = deque()  # (monotonic soniya, °C)
+        self._gpu_hist: deque = deque()  # (o'lchov vaqti, °C) — har GPU_POLL_S da bitta
         self._tasks: set = set()
         self._poll_running = False
         # Har bir amal _gen ni oshiradi: amaldan OLDIN boshlangan poll natijasi
@@ -865,12 +1020,36 @@ class NitroFanWindow(QMainWindow):
         title_box.addWidget(self.lbl_subtitle)
         header.addLayout(title_box)
         header.addStretch()
+        # Quvvat rejimi (power-profiles-daemon) — bo'lmasa yashirin qoladi.
+        self.power_box = QWidget()
+        pb = QHBoxLayout(self.power_box)
+        pb.setContentsMargins(0, 0, 0, 0)
+        pb.setSpacing(0)
+        self.power_group = QButtonGroup(self)
+        self.power_group.setExclusive(True)
+        self.power_btns = {}
+        for i, (name, label, tip, _col) in enumerate(POWER_PROFILES):
+            b = QPushButton(label)
+            b.setObjectName("seg")
+            b.setProperty("seg", "l" if i == 0 else "r" if i == len(POWER_PROFILES) - 1 else "m")
+            b.setProperty("profile", name)
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c, n=name: self.on_power_profile(n))
+            self.power_group.addButton(b)
+            self.power_btns[name] = b
+            pb.addWidget(b)
+        self.power_box.setVisible(False)
+        self._power_profile = ""
+        header.addWidget(self.power_box, 0, Qt.AlignVCenter)
+        header.addSpacing(14)
         self.badge = QLabel("● SERVICE")
         self.badge.setObjectName("badge")
         self.badge_rgb = QLabel("● RGB")
         self.badge_rgb.setObjectName("badge")
-        header.addWidget(self.badge)
-        header.addWidget(self.badge_rgb)
+        header.addWidget(self.badge, 0, Qt.AlignVCenter)
+        header.addWidget(self.badge_rgb, 0, Qt.AlignVCenter)
         layout.addLayout(header)
 
         tabs = QTabWidget()
@@ -895,12 +1074,15 @@ class NitroFanWindow(QMainWindow):
         g_layout.setContentsMargins(12, 12, 12, 6)
         self.g_cpu = GaugeWidget("CPU TEMP", "°C", 100,
                                  warn_at=CPU_WARM_C, hot_at=CPU_HOT_C)
+        self.g_gpu = GaugeWidget("GPU TEMP", "°C", 100,
+                                 warn_at=GPU_WARM_C, hot_at=GPU_HOT_C)
+        self.g_gpu.set_value(0, "", "—")
+        self.g_gpu.setVisible(find_nvidia_gpu() is not None)
         self.g_cpu_fan = GaugeWidget("RAM", "%", 100)
-        self.g_gpu_fan = GaugeWidget("XOTIRA", "%", 100)
         self.g_mode = GaugeWidget("FAN", "%", 100)
         g_layout.addWidget(self.g_cpu, 0, 0)
-        g_layout.addWidget(self.g_cpu_fan, 0, 1)
-        g_layout.addWidget(self.g_gpu_fan, 0, 2)
+        g_layout.addWidget(self.g_gpu, 0, 1)
+        g_layout.addWidget(self.g_cpu_fan, 0, 2)
         g_layout.addWidget(self.g_mode, 0, 3)
         layout.addWidget(gauges_card)
 
@@ -935,14 +1117,19 @@ class NitroFanWindow(QMainWindow):
         _bigf = self.lbl_swap.font()
         _bigf.setPointSize(_bigf.pointSize() + 4)
         _bigf.setBold(True)
-        self.lbl_swap.setFont(QFont(_bigf))
-        self.lbl_zram.setFont(QFont(_bigf))
+        self.lbl_disk = QLabel("Disk: —")
+        self.lbl_disk.setObjectName("info")
+        for lbl in (self.lbl_swap, self.lbl_zram, self.lbl_disk):
+            lbl.setFont(QFont(_bigf))
+        self.lbl_zram.setVisible(False)       # zram bo'lsagina ko'rsatiladi
         self.lbl_nvme = QLabel("SSD: —")
         self.lbl_nvme.setObjectName("info")
         row.addStretch()
         row.addWidget(self.lbl_swap)
         row.addStretch()
         row.addWidget(self.lbl_zram)
+        row.addStretch()
+        row.addWidget(self.lbl_disk)
         row.addStretch()
         sys_l.addLayout(row)
         self.lbl_alert = QLabel("")
@@ -1297,6 +1484,24 @@ class NitroFanWindow(QMainWindow):
                 background: {PANEL2}; border: 1px solid {BORDER}; border-radius: 14px;
                 padding: 6px 12px; font-weight: 700; font-size: 11px; color: {MUTED};
             }}
+            QPushButton#seg {{
+                background: {PANEL2}; color: {MUTED}; border: 1px solid {BORDER};
+                padding: 6px 12px; font-weight: 700; font-size: 11px;
+            }}
+            QPushButton#seg:hover {{ color: {TEXT}; }}
+            QPushButton#seg:disabled {{ color: {BORDER}; }}
+            QPushButton#seg[seg="l"] {{ border-top-left-radius: 14px; border-bottom-left-radius: 14px; }}
+            QPushButton#seg[seg="m"] {{ border-left: none; border-right: none; }}
+            QPushButton#seg[seg="r"] {{ border-top-right-radius: 14px; border-bottom-right-radius: 14px; }}
+            QPushButton#seg[profile="power-saver"]:checked {{
+                background: {ACCENT}; color: #04120a; border-color: {ACCENT};
+            }}
+            QPushButton#seg[profile="balanced"]:checked {{
+                background: {ACCENT2}; color: #04120a; border-color: {ACCENT2};
+            }}
+            QPushButton#seg[profile="performance"]:checked {{
+                background: {WARN}; color: #04120a; border-color: {WARN};
+            }}
             QFrame#card {{
                 background: {PANEL}; border: 1px solid {BORDER}; border-radius: 16px;
             }}
@@ -1311,6 +1516,11 @@ class NitroFanWindow(QMainWindow):
                 background: {PANEL2}; color: {TEXT}; border: 1px solid {BORDER};
                 border-radius: 8px; padding: 6px 10px;
             }}
+            QComboBox::drop-down {{
+                subcontrol-origin: padding; subcontrol-position: center right;
+                width: 26px; border: none; background: transparent;
+            }}
+            QComboBox::down-arrow {{ image: url({arrow_png()}); width: 10px; height: 6px; }}
             QComboBox QAbstractItemView {{
                 background: {PANEL2}; color: {TEXT}; selection-background-color: {ACCENT2};
             }}
@@ -1319,10 +1529,7 @@ class NitroFanWindow(QMainWindow):
                 border-radius: 10px; padding: 8px 12px; font-weight: 700; font-size: 12px;
             }}
             QLabel#statusbar {{ color: {MUTED}; font-size: 11px; padding: 2px 4px; }}
-            QTabWidget::pane {{
-                border: 1px solid {BORDER}; border-radius: 12px; background: {BG};
-                top: -1px;
-            }}
+            QTabWidget::pane {{ border: none; border-top: 1px solid {BORDER}; background: {BG}; }}
             QTabBar::tab {{
                 background: {PANEL2}; color: {MUTED}; padding: 10px 18px;
                 margin-right: 4px; border-top-left-radius: 10px; border-top-right-radius: 10px;
@@ -1408,6 +1615,67 @@ class NitroFanWindow(QMainWindow):
             return None
         return statistics.median(vals)
 
+    def _push_gpu(self, st: Status):
+        if st.gpu_state != "on" or st.gpu_temp is None:
+            self._gpu_hist.clear()          # uxladi / o'qilmadi — eski qiymatga tayanmaymiz
+            return
+        if not self._gpu_hist or self._gpu_hist[-1][0] != st.gpu_ts:
+            self._gpu_hist.append((st.gpu_ts, st.gpu_temp))
+        while self._gpu_hist and st.gpu_ts - self._gpu_hist[0][0] > GPU_ALERT_S:
+            self._gpu_hist.popleft()
+
+    def _gpu_steady(self) -> Optional[float]:
+        """So'nggi GPU_ALERT_S dagi eng past qiymat (≥2 o'lchov) — bitta sakrash hisobga olinmaydi."""
+        if len(self._gpu_hist) < 2:
+            return None
+        return min(t for _ts, t in self._gpu_hist)
+
+    def _show_gpu(self, st: Status):
+        self._push_gpu(st)
+        if st.gpu_state == "none":
+            self.g_gpu.setVisible(False)
+            return
+        self.g_gpu.setVisible(True)
+        if st.gpu_state == "sleep":
+            self.g_gpu.set_value(0, "uxlayapti", "—")
+        elif st.gpu_temp is None:
+            self.g_gpu.set_value(0, "o'qilmadi", "—")
+        else:
+            sub = f"{st.gpu_power:.0f} W" if st.gpu_power is not None else "NVIDIA"
+            self.g_gpu.set_value(st.gpu_temp, sub)
+
+    def _show_power_profile(self, name: str):
+        known = name in self.power_btns
+        self.power_box.setVisible(known)
+        if not known or self._power_busy():
+            return
+        self._power_profile = name
+        btn = self.power_btns[name]
+        if not btn.isChecked():
+            btn.setChecked(True)
+
+    def _power_busy(self) -> bool:
+        return not all(b.isEnabled() for b in self.power_btns.values())
+
+    def on_power_profile(self, name: str):
+        if name == self._power_profile:
+            return
+        old = self._power_profile
+        label = next(lbl for n, lbl, *_ in POWER_PROFILES if n == name)
+
+        def then(res):
+            ok, err = res
+            if ok:
+                self._power_profile = name
+                self.set_status(f"Quvvat rejimi: {label}", True)
+            else:
+                if old in self.power_btns:
+                    self.power_btns[old].setChecked(True)
+                self.set_status(f"Quvvat rejimi o'zgarmadi: {err}", False)
+
+        self._action(set_power_profile, name, busy=f"Quvvat rejimi: {label}…",
+                     then=then, buttons=tuple(self.power_btns.values()))
+
     def refresh(self):
         """Holatni FON oqimida yig'adi — GUI hech qachon kutib qolmaydi.
 
@@ -1471,11 +1739,14 @@ class NitroFanWindow(QMainWindow):
                 st.mem_percent,
                 f"{st.mem_used_gb:.1f}/{st.mem_total_gb:.0f} GB",
             )
+        self._show_gpu(st)
         if st.disk_percent is not None:
-            self.g_gpu_fan.set_value(
-                st.disk_percent,
-                f"{st.disk_used_gb:.0f}/{st.disk_total_gb:.0f} GB",
+            self.lbl_disk.setText(
+                f"Disk: {st.disk_percent:.0f}%  ({st.disk_used_gb:.0f}/{st.disk_total_gb:.0f} GB)"
             )
+            col = HOT if st.disk_percent >= 95 else WARN if st.disk_percent >= 85 else ACCENT
+            self._css(self.lbl_disk, f"color: {col}; font-weight: 700;")
+        self._show_power_profile(st.power_profile)
 
         target, auto = 0.0, False
         if cpu_fan:
@@ -1513,6 +1784,7 @@ class NitroFanWindow(QMainWindow):
                 self._css(self.lbl_swap, f"color: {WARN}; font-weight: 700;")
             else:
                 self._css(self.lbl_swap, f"color: {ACCENT}; font-weight: 700;")
+        self.lbl_zram.setVisible(st.zram_percent is not None)
         if st.zram_percent is not None:
             ratio = f"  {st.zram_ratio:.1f}x" if st.zram_ratio else ""
             self.lbl_zram.setText(
@@ -1560,9 +1832,19 @@ class NitroFanWindow(QMainWindow):
             critical = True
         elif cpu_steady is not None and cpu_steady >= CPU_WARM_C:
             warnings.append(f"CPU {cpu_steady:.0f}°C — issiq")
+        gpu_steady = self._gpu_steady()
+        if gpu_steady is not None and gpu_steady >= GPU_HOT_C:
+            warnings.append(f"GPU {gpu_steady:.0f}°C — juda issiq")
+            critical = True
+        elif gpu_steady is not None and gpu_steady >= GPU_WARM_C:
+            warnings.append(f"GPU {gpu_steady:.0f}°C — issiq")
         fans_off = bool(st.fans) and all(not f.auto and f.target < 1 for f in st.fans)
-        if fans_off and not self._auto_boosted and cpu_steady is not None and cpu_steady >= FAN_OFF_WARN_C:
-            warnings.append(f"Fanlar to'xtatilgan, CPU {cpu_steady:.0f}°C — AUTO tavsiya etiladi")
+        if fans_off and not self._auto_boosted:
+            hot = [(n, t) for n, t in (("CPU", cpu_steady), ("GPU", gpu_steady))
+                   if t is not None and t >= FAN_OFF_WARN_C]
+            if hot:
+                n, t = max(hot, key=lambda x: x[1])
+                warnings.append(f"Fanlar to'xtatilgan, {n} {t:.0f}°C — AUTO tavsiya etiladi")
         if st.nvme_temp is not None and st.nvme_temp >= 75:
             warnings.append(f"SSD {st.nvme_temp:.0f}°C — xavfli issiqlik")
             critical = True

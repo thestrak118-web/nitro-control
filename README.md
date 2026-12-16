@@ -82,13 +82,21 @@ nitro-rgb -m 2 -s 3 -b 100                         # neon effect
 
 ## GUI features
 
-- Live CPU / RAM / disk / FAN gauges (FAN shows AUTO or QO'LDA, i.e. manual)
+- Live CPU / GPU / RAM / FAN gauges (FAN shows AUTO or QO'LDA, i.e. manual)
+- NVIDIA GPU temperature and power draw. The dGPU sleeps when idle (RTD3), and the GUI
+  never wakes it: it shows `— uxlayapti` (asleep) and calls `nvidia-smi` only while
+  the GPU is already awake, at most once every 10 s.
+- Power profile switch in the header (Tejamkor / Muvozanat / Unumdor = power-saver /
+  balanced / performance) via power-profiles-daemon; no password in an active session.
+  Hidden when the daemon is not installed.
 - 3-minute chart: CPU temperature and fan speed, with the 80 / 90 °C lines
 - Auto / Max / Quiet fan modes; the manual slider follows the current manual speed
 - Keyboard RGB presets + effects (Breath, Neon, Wave, …)
-- RAM / Swap / SSD temperature
-- Auto fan boost on sustained heat, **only in AUTO mode**; a manual speed is never
-  changed. When fans are stopped by hand and the CPU runs hot, a warning suggests AUTO.
+- Swap / zram / disk usage
+- Auto fan boost on sustained heat (CPU ≥ 90 °C or GPU ≥ 87 °C), **only in AUTO mode**;
+  a manual speed is never changed. When fans are stopped by hand and the CPU or GPU runs
+  hot, a warning suggests AUTO. The GPU check matters because nbfc drives both fans from
+  the CPU temperature: in games the GPU can heat up while the CPU stays cool.
 
 Menu entry: **Nitro Control**
 
@@ -121,7 +129,7 @@ nitro-fan probe
 
 **Package depends:** `systemd`, `python3`, `python3-pyqt5`  
 
-**Recommends:** `curl`, `lm-sensors`, `dmidecode`  
+**Recommends:** `curl`, `lm-sensors`, `dmidecode`, `power-profiles-daemon`  
 
 **Optional:**
 
