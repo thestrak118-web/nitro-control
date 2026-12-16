@@ -62,7 +62,7 @@ fi
 mapfile -t modes < <(nbfc status 2>/dev/null | awk -F': *' '
   /^Auto Control Enabled/ { auto = ($2 ~ /true/) }
   /^Target Fan Speed/     { if (auto) print "auto"; else printf "%d\n", $2 + 0.5 }')
-log "uyg'ongandan keyin nbfc fan boshqaruvi qayta yoqilmoqda (rejim: ${modes[*]:-?})"
+log "nbfc fan boshqaruvi qayta yoqilmoqda (rejim: ${modes[*]:-?})"
 
 systemctl restart nbfc_service.service || { log "nbfc_service qayta ishga tushmadi"; exit 1; }
 # auto.conf drop-in (ExecStartPost) xizmat ishga tushganda AUTO qo'yadi — qo'lda tanlov bo'lsa qaytaramiz

@@ -82,11 +82,13 @@ nitro-rgb -m 2 -s 3 -b 100                         # neon effect
 
 ## GUI features
 
-- Live CPU / fan gauges
-- Auto / Max / Quiet fan modes
+- Live CPU / RAM / disk / FAN gauges (FAN shows AUTO or QO'LDA, i.e. manual)
+- 3-minute chart: CPU temperature and fan speed, with the 80 / 90 °C lines
+- Auto / Max / Quiet fan modes; the manual slider follows the current manual speed
 - Keyboard RGB presets + effects (Breath, Neon, Wave, …)
 - RAM / Swap / SSD temperature
-- Auto fan boost on critical heat or RAM pressure
+- Auto fan boost on sustained heat, **only in AUTO mode**; a manual speed is never
+  changed. When fans are stopped by hand and the CPU runs hot, a warning suggests AUTO.
 
 Menu entry: **Nitro Control**
 

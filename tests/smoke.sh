@@ -35,6 +35,7 @@ echo "== display.sh asosiy buyruqlar =="
 if bash usr/lib/nitro-control/display.sh help >/dev/null 2>&1; then ok "display help"; else bad "display help"; fi
 if bash usr/lib/nitro-control/display.sh status >/dev/null 2>&1; then ok "display status"; else bad "display status"; fi
 
+if python3 tests/gui_test.py 2>/dev/null | sed 's/^== .* ==$//' | grep -v '^$'; then :; else bad "gui_test.py"; fi
 if bash tests/resume_test.sh | sed 's/^== .* ==$//' | grep -v '^$'; then :; else bad "resume_test.sh"; fi
 
 echo

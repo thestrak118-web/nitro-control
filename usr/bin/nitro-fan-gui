@@ -60,6 +60,8 @@ TRACK = "#2a3544"
 # Real-time yangilanish oralig'i (ms). Ma'lumot fon oqimida yig'iladi,
 # shuning uchun bu GUI'ni sekinlashtirmaydi.
 POLL_MS = 1000
+CHART_S = 180       # grafik: so'nggi 3 daqiqa
+FAN_OFF_WARN_C = 70 # fanlar qo'lda to'xtatilgan va CPU shundan issiq — faqat ogohlantirish
 
 # CPU harorati. i9/i7 H protsessorlar turbo paytida 1–2 soniyaga 90°C+ ga
 # sakraydi va darhol 45°C ga qaytadi — bu qizish emas, korpus sovuq qoladi.
@@ -636,6 +638,93 @@ class GaugeWidget(QWidget):
             p.drawText(QRectF(0, cy + radius * 0.25, w, 16), Qt.AlignHCenter, self.subtitle)
 
 
+class HistoryChart(QWidget):
+    """So'nggi CHART_S soniya: CPU harorati (°C) va fan tezligi (%) — bitta 0–100 o'qda."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.points: deque = deque()   # (monotonic, cpu °C yoki None, fan % yoki None)
+        self.setMinimumHeight(110)
+
+    def push(self, cpu: Optional[float], fan: Optional[float]):
+        now = time.monotonic()
+        self.points.append((now, cpu, fan))
+        while self.points and now - self.points[0][0] > CHART_S:
+            self.points.popleft()
+        self.update()
+
+    def _series(self, idx: int, x, y):
+        path, started = QPainterPath(), False
+        for p in self.points:
+            v = p[idx]
+            if v is None:
+                started = False
+                continue
+            pt = QPointF(x(p[0]), y(v))
+            if started:
+                path.lineTo(pt)
+            else:
+                path.moveTo(pt)
+                started = True
+        return path
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        left, right, top, bottom = 34, 10, 22, 20
+        pw, ph = max(1, w - left - right), max(1, h - top - bottom)
+        now = time.monotonic()
+
+        def x(ts):
+            return left + pw * (1 - min(CHART_S, max(0.0, now - ts)) / CHART_S)
+
+        def y(v):
+            return top + ph * (1 - min(100.0, max(0.0, v)) / 100.0)
+
+        small = QFont("Sans Serif", 8)
+        p.setFont(small)
+        for v in (0, 50, 100):                       # o'q va to'r
+            p.setPen(QPen(QColor(TRACK), 1))
+            p.drawLine(QPointF(left, y(v)), QPointF(left + pw, y(v)))
+            p.setPen(QColor(MUTED))
+            p.drawText(QRectF(0, y(v) - 8, left - 6, 16), Qt.AlignRight | Qt.AlignVCenter, str(v))
+        for v, col in ((CPU_WARM_C, WARN), (CPU_HOT_C, HOT)):   # issiq / juda issiq chegaralari
+            c = QColor(col)
+            c.setAlpha(110)
+            p.setPen(QPen(c, 1, Qt.DashLine))
+            p.drawLine(QPointF(left, y(v)), QPointF(left + pw, y(v)))
+        p.setPen(QColor(MUTED))
+        for sec, label in ((CHART_S, "-3 daq"), (120, "-2 daq"), (60, "-1 daq"), (0, "hozir")):
+            tx = left + pw * (1 - sec / CHART_S)
+            if sec == CHART_S:            # chetdagi yozuvlar ichkariga tekislanadi (kesilmasin)
+                r, a = QRectF(tx, top + ph + 3, 60, 16), Qt.AlignLeft
+            elif sec == 0:
+                r, a = QRectF(tx - 60, top + ph + 3, 60, 16), Qt.AlignRight
+            else:
+                r, a = QRectF(tx - 30, top + ph + 3, 60, 16), Qt.AlignHCenter
+            p.drawText(r, a, label)
+
+        fan = self._series(2, x, y)                  # fan — ko'k chiziq
+        p.setPen(QPen(QColor(ACCENT2), 2))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(fan)
+        cpu = self._series(1, x, y)                  # CPU — yashil→sariq→qizil chiziq
+        last = next((pt[1] for pt in reversed(self.points) if pt[1] is not None), None)
+        col = QColor(HOT if last and last >= CPU_HOT_C else WARN if last and last >= CPU_WARM_C else ACCENT)
+        p.setPen(QPen(col, 2.2))
+        p.drawPath(cpu)
+
+        p.setFont(QFont("Sans Serif", 9))            # izoh
+        lx = left
+        for text, c in (("● CPU °C", col), ("● Fan %", QColor(ACCENT2))):
+            p.setPen(c)
+            p.drawText(QRectF(lx, 2, 90, 16), Qt.AlignLeft | Qt.AlignVCenter, text)
+            lx += 84
+        p.setPen(QColor(MUTED))
+        p.drawText(QRectF(left, 2, pw, 16), Qt.AlignRight | Qt.AlignVCenter, "so'nggi 3 daqiqa")
+
+
 class Card(QFrame):
     # QGraphicsDropShadowEffect ataylab ishlatilmaydi: u ichidagi har bir
     # o'zgarishda (gauge yangilanishi) butun kartani offscreen chizib blur
@@ -673,7 +762,7 @@ class NitroFanWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Nitro Control — Fan + RGB")
         self.setMinimumSize(760, 620)
-        self.resize(820, 660)
+        self.resize(820, 720)
         self._color = QColor(0, 230, 118)  # nitro green
         self._last_alert_key = ""
         # Fan faqat foydalanuvchi AUTO tanlagan bo'lsa avtomatik boshqariladi.
@@ -693,6 +782,11 @@ class NitroFanWindow(QMainWindow):
         self._css_cache: dict = {}
         self._build_ui()
         self._apply_style()
+        # Ichidagi narsalar siqilmasin (o'lchagich yozuvlari kesilardi): minimal o'lcham — tarkibdan
+        need = self.centralWidget().minimumSizeHint()
+        self.setMinimumSize(max(760, need.width()), max(620, need.height()))
+        if self.height() < need.height():
+            self.resize(self.width(), need.height())
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(POLL_MS)
@@ -803,7 +897,7 @@ class NitroFanWindow(QMainWindow):
                                  warn_at=CPU_WARM_C, hot_at=CPU_HOT_C)
         self.g_cpu_fan = GaugeWidget("RAM", "%", 100)
         self.g_gpu_fan = GaugeWidget("XOTIRA", "%", 100)
-        self.g_mode = GaugeWidget("TARGET", "%", 100)
+        self.g_mode = GaugeWidget("FAN", "%", 100)
         g_layout.addWidget(self.g_cpu, 0, 0)
         g_layout.addWidget(self.g_cpu_fan, 0, 1)
         g_layout.addWidget(self.g_gpu_fan, 0, 2)
@@ -867,12 +961,10 @@ class NitroFanWindow(QMainWindow):
         self.btn_auto = PillButton("AUTO REJIM", "primary")
         self.btn_max = PillButton("MAX 100%", "danger")
         self.btn_quiet = PillButton("JIM 25%", "secondary")
-        self.btn_refresh = PillButton("YANGILASH", "ghost")
         self.btn_auto.clicked.connect(self.on_auto)
         self.btn_max.clicked.connect(lambda: self.apply_speed(100))
         self.btn_quiet.clicked.connect(lambda: self.apply_speed(25))
-        self.btn_refresh.clicked.connect(self.refresh)
-        for b in (self.btn_auto, self.btn_max, self.btn_quiet, self.btn_refresh):
+        for b in (self.btn_auto, self.btn_max, self.btn_quiet):
             btns.addWidget(b)
         c_layout.addLayout(btns)
 
@@ -886,6 +978,9 @@ class NitroFanWindow(QMainWindow):
         self.slider.setTickPosition(QSlider.TicksBelow)
         self.slider.setTickInterval(10)
         self.slider.valueChanged.connect(lambda v: self.lbl_slider.setText(f"Qo'lda: {v}%"))
+        # Foydalanuvchi surgan, lekin hali qo'llamagan qiymatni poll ustidan yozmaymiz.
+        self._slider_dirty = False
+        self.slider.actionTriggered.connect(lambda _a: setattr(self, "_slider_dirty", True))
         self.btn_apply = PillButton("QO'LLASH", "accent")
         self.btn_apply.setFixedWidth(120)
         self.btn_apply.clicked.connect(lambda: self.apply_speed(self.slider.value()))
@@ -894,7 +989,13 @@ class NitroFanWindow(QMainWindow):
         slider_row.addWidget(self.btn_apply)
         c_layout.addLayout(slider_row)
         layout.addWidget(ctrl)
-        layout.addStretch()
+
+        chart_card = Card()
+        ch_l = QVBoxLayout(chart_card)
+        ch_l.setContentsMargins(12, 10, 12, 8)
+        self.chart = HistoryChart()
+        ch_l.addWidget(self.chart)
+        layout.addWidget(chart_card, 1)
         self._fan_btns = (self.btn_auto, self.btn_max, self.btn_quiet, self.btn_apply)
         return w
 
@@ -1187,6 +1288,7 @@ class NitroFanWindow(QMainWindow):
                 font-family: 'Segoe UI', 'Ubuntu', 'Noto Sans', sans-serif;
                 font-size: 13px;
             }}
+            QLabel, QSlider, QCheckBox, QRadioButton {{ background: transparent; }}
             QLabel#title {{
                 font-size: 22px; font-weight: 800; letter-spacing: 1.5px; color: {TEXT};
             }}
@@ -1378,10 +1480,14 @@ class NitroFanWindow(QMainWindow):
         target, auto = 0.0, False
         if cpu_fan:
             target, auto = cpu_fan.target, cpu_fan.auto
-        mode_txt = "AUTO" if auto else "MANUAL"
+        mode_txt = "AUTO" if auto else "QO'LDA"
         if self._auto_boosted and not auto:
             mode_txt = "AUTO·BOOST"  # AUTO rejim, issiqlik uchun vaqtincha 100%
         self.g_mode.set_value(target, mode_txt)
+        if cpu_fan and not auto and not self._auto_boosted and not self._slider_dirty \
+                and not self.slider.isSliderDown():
+            self.slider.setValue(int(round(target)))   # slayder — hozirgi qo'lda tezlik
+        self.chart.push(shown, target if cpu_fan else None)
 
         # RAM / SSD labels
         if st.mem_percent is not None:
@@ -1454,6 +1560,9 @@ class NitroFanWindow(QMainWindow):
             critical = True
         elif cpu_steady is not None and cpu_steady >= CPU_WARM_C:
             warnings.append(f"CPU {cpu_steady:.0f}°C — issiq")
+        fans_off = bool(st.fans) and all(not f.auto and f.target < 1 for f in st.fans)
+        if fans_off and not self._auto_boosted and cpu_steady is not None and cpu_steady >= FAN_OFF_WARN_C:
+            warnings.append(f"Fanlar to'xtatilgan, CPU {cpu_steady:.0f}°C — AUTO tavsiya etiladi")
         if st.nvme_temp is not None and st.nvme_temp >= 75:
             warnings.append(f"SSD {st.nvme_temp:.0f}°C — xavfli issiqlik")
             critical = True
@@ -1533,7 +1642,8 @@ class NitroFanWindow(QMainWindow):
     def apply_speed(self, percent: int):
         self._note_user_fan_action()
         self.slider.setValue(percent)
-        self.g_mode.set_value(percent, "MANUAL")
+        self._slider_dirty = False
+        self.g_mode.set_value(percent, "QO'LDA")
 
         def then(res):
             ok, err = res
