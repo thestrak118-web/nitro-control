@@ -5,13 +5,16 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
+import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from PyQt5.QtCore import Qt, QTimer, QPointF, QRectF
+from PyQt5.QtCore import Qt, QTimer, QPointF, QRectF, QThread, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QFont,
@@ -38,7 +41,6 @@ from PyQt5.QtWidgets import (
     QTabWidget,
     QVBoxLayout,
     QWidget,
-    QGraphicsDropShadowEffect,
 )
 
 
@@ -54,6 +56,19 @@ HOT = "#ff5252"
 TEXT = "#e8eef5"
 MUTED = "#8a9bb0"
 TRACK = "#2a3544"
+
+# Real-time yangilanish oralig'i (ms). Ma'lumot fon oqimida yig'iladi,
+# shuning uchun bu GUI'ni sekinlashtirmaydi.
+POLL_MS = 1000
+
+# CPU harorati. i9/i7 H protsessorlar turbo paytida 1–2 soniyaga 90°C+ ga
+# sakraydi va darhol 45°C ga qaytadi — bu qizish emas, korpus sovuq qoladi.
+# Shuning uchun gauge ham, ogohlantirish ham oniy o'lchovga emas, so'nggi
+# soniyalar medianiga qaraydi: qisqa sakrashlar hisobga olinmaydi.
+CPU_SHOW_S = 5      # gauge: 5 s median
+CPU_ALERT_S = 15    # ogohlantirish: 15 s ning yarmidan ko'pi issiq bo'lsa
+CPU_WARM_C = 80     # "issiq" (to'q sariq)
+CPU_HOT_C = 90      # "juda issiq" (qizil) + fan 100%
 
 DEV_DYN = "/dev/acer-gkbbl-0"
 DEV_STATIC = "/dev/acer-gkbbl-static-0"
@@ -122,6 +137,7 @@ class Status:
     disk_percent: Optional[float] = None
     disk_used_gb: Optional[float] = None
     disk_total_gb: Optional[float] = None
+    displays: List[Tuple[str, str, str, str]] = field(default_factory=list)
 
 
 def parse_nbfc_status(text: str) -> List[FanInfo]:
@@ -331,6 +347,7 @@ def fetch_status() -> Status:
 
     st.cpu_temp, st.fan1_rpm, st.fan2_rpm, st.nvme_temp = parse_sensors()
     st.disk_percent, st.disk_used_gb, st.disk_total_gb = parse_disk()
+    st.displays = list_display_outputs()
     return st
 
 
@@ -414,6 +431,21 @@ def set_effect(
         return False, str(e)
 
 
+def rgb_off() -> Tuple[bool, str]:
+    ok, msg = set_static_color(0, 0, 0, 0)
+    # also force brightness 0 dynamic
+    if rgb_available():
+        try:
+            payload = [0] * 16
+            payload[2] = 0
+            payload[9] = 1
+            with open(DEV_DYN, "wb") as cd:
+                cd.write(bytes(payload))
+        except Exception:
+            pass
+    return ok, ("Klaviatura RGB o'chirildi" if ok else msg)
+
+
 # ── Display / external monitor ───────────────────────────────────────────────
 DRM_PATH = "/sys/class/drm"
 
@@ -492,25 +524,67 @@ def display_fix(allow_install: bool = False) -> Tuple[bool, str]:
     return p.returncode == 0, (p.stdout or p.stderr or "").strip()
 
 
+# ── Background tasks ───────────────────────────────────────────────────────
+
+class _Task(QThread):
+    """Bitta funksiyani fon oqimida bajaradi, natijani GUI oqimiga qaytaradi.
+
+    Barcha subprocess / qurilma chaqiruvlari shu orqali o'tadi — shuning uchun
+    nbfc xizmati band bo'lsa, pkexec parol kutsa yoki apt ishlasa ham oyna
+    qotmaydi.
+    """
+
+    done = pyqtSignal(object)
+
+    def __init__(self, fn, args, then, parent=None):
+        super().__init__(parent)
+        self._fn = fn
+        self._args = args
+        self.then = then
+
+    def run(self):
+        try:
+            res = self._fn(*self._args)
+        except Exception as e:  # noqa: BLE001 — xato GUI'ga natija sifatida qaytadi
+            res = e
+        self.done.emit(res)
+
+
 # ── Widgets ────────────────────────────────────────────────────────────────
 
 class GaugeWidget(QWidget):
-    def __init__(self, title: str = "", unit: str = "°C", max_val: float = 100, parent=None):
+    def __init__(self, title: str = "", unit: str = "°C", max_val: float = 100,
+                 warn_at: Optional[float] = None, hot_at: Optional[float] = None,
+                 parent=None):
         super().__init__(parent)
         self.title = title
         self.unit = unit
         self.max_val = max_val
+        # Berilsa, rang shu mutlaq chegaralar bo'yicha (masalan CPU: 80/90 °C).
+        self.warn_at = warn_at
+        self.hot_at = hot_at
         self.value = 0.0
         self.subtitle = ""
         self.setMinimumSize(140, 150)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
     def set_value(self, value: float, subtitle: str = ""):
-        self.value = max(0.0, float(value))
+        value = max(0.0, float(value))
+        # Ko'rinadigan narsa o'zgarmasa qayta chizmaymiz (har soniyada 4 gauge).
+        if round(value) == round(self.value) and subtitle == self.subtitle:
+            self.value = value
+            return
+        self.value = value
         self.subtitle = subtitle
         self.update()
 
     def _color_for(self, ratio: float) -> QColor:
+        if self.warn_at is not None and self.hot_at is not None:
+            if self.value >= self.hot_at:
+                return QColor(HOT)
+            if self.value >= self.warn_at:
+                return QColor(WARN)
+            return QColor(ACCENT)
         if ratio < 0.45:
             return QColor(ACCENT)
         if ratio < 0.7:
@@ -563,14 +637,12 @@ class GaugeWidget(QWidget):
 
 
 class Card(QFrame):
+    # QGraphicsDropShadowEffect ataylab ishlatilmaydi: u ichidagi har bir
+    # o'zgarishda (gauge yangilanishi) butun kartani offscreen chizib blur
+    # qiladi — chizish ~4.5x sekinlashadi. Ko'rinish QSS border bilan beriladi.
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("card")
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(24)
-        shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 120))
-        self.setGraphicsEffect(shadow)
 
 
 class PillButton(QPushButton):
@@ -602,16 +674,84 @@ class NitroFanWindow(QMainWindow):
         self.setWindowTitle("Nitro Control — Fan + RGB")
         self.setMinimumSize(760, 620)
         self.resize(820, 660)
-        self._applying = False
         self._color = QColor(0, 230, 118)  # nitro green
         self._last_alert_key = ""
+        # Fan faqat foydalanuvchi AUTO tanlagan bo'lsa avtomatik boshqariladi.
+        # _auto_boosted: AUTO rejimda ilova o'zi 100% ga ko'targan — sovigach AUTO ga qaytadi.
+        # _boost_hold:   ogohlantirish paytida foydalanuvchi fan tugmasini bosgan —
+        #                shu to'lqin tugaguncha qayta ko'tarmaymiz.
         self._auto_boosted = False
+        self._boost_hold = False
+        # Holat qatoriga ogohlantirish yozgan bo'lsak — sovigach uni almashtiramiz.
+        self._alert_status = ""
+        self._cpu_hist: deque = deque()  # (monotonic soniya, °C)
+        self._tasks: set = set()
+        self._poll_running = False
+        # Har bir amal _gen ni oshiradi: amaldan OLDIN boshlangan poll natijasi
+        # eskirgan bo'ladi va tashlanadi (eski "MANUAL 8%" qaytib chiqmaydi).
+        self._gen = 0
+        self._css_cache: dict = {}
         self._build_ui()
         self._apply_style()
-        self.refresh()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
-        self.timer.start(2000)
+        self.timer.start(POLL_MS)
+        self.refresh()
+
+    # ── background helpers ────────────────────────────────────────────────
+    def _bg(self, fn, *args, then=None):
+        task = _Task(fn, args, then, parent=self)
+        task.done.connect(self._on_task_done)
+        task.finished.connect(task.deleteLater)
+        self._tasks.add(task)
+        task.start()
+
+    def _on_task_done(self, res):
+        task = self.sender()
+        self._tasks.discard(task)
+        then = getattr(task, "then", None)
+        if then is not None:
+            then(res)
+
+    def _action(self, fn, *args, busy: str = "…", then=None, buttons=()):
+        """Tizimni o'zgartiruvchi amalni fonda bajaradi; tugmalarni vaqtincha o'chiradi."""
+        self._gen += 1
+        for b in buttons:
+            b.setEnabled(False)
+        self.set_status(busy, True)
+
+        def _done(res):
+            for b in buttons:
+                b.setEnabled(True)
+            if isinstance(res, Exception):
+                res = (False, str(res))
+            self._gen += 1
+            if then is not None:
+                then(res)
+            self.refresh()
+
+        self._bg(fn, *args, then=_done)
+
+    def _css(self, widget, css: str):
+        """setStyleSheet faqat o'zgarganda — har soniyada qayta polish qilmaslik uchun."""
+        key = id(widget)
+        if self._css_cache.get(key) != css:
+            self._css_cache[key] = css
+            widget.setStyleSheet(css)
+
+    def closeEvent(self, event):
+        self.timer.stop()
+        for t in list(self._tasks):
+            t.wait(1500)
+        if self._auto_boosted:
+            # Ilova o'zi ko'targan 100% "qo'lda 100%" bo'lib qolib ketmasin:
+            # yopilishda foydalanuvchi tanlagan AUTO ga qaytaramiz.
+            try:
+                nbfc_set_auto()
+            except Exception:
+                pass
+            self._auto_boosted = False
+        super().closeEvent(event)
 
     def _build_ui(self):
         root = QWidget()
@@ -659,7 +799,8 @@ class NitroFanWindow(QMainWindow):
         gauges_card = Card()
         g_layout = QGridLayout(gauges_card)
         g_layout.setContentsMargins(12, 12, 12, 6)
-        self.g_cpu = GaugeWidget("CPU TEMP", "°C", 100)
+        self.g_cpu = GaugeWidget("CPU TEMP", "°C", 100,
+                                 warn_at=CPU_WARM_C, hot_at=CPU_HOT_C)
         self.g_cpu_fan = GaugeWidget("RAM", "%", 100)
         self.g_gpu_fan = GaugeWidget("XOTIRA", "%", 100)
         self.g_mode = GaugeWidget("TARGET", "%", 100)
@@ -754,6 +895,7 @@ class NitroFanWindow(QMainWindow):
         c_layout.addLayout(slider_row)
         layout.addWidget(ctrl)
         layout.addStretch()
+        self._fan_btns = (self.btn_auto, self.btn_max, self.btn_quiet, self.btn_apply)
         return w
 
     def _build_rgb_tab(self) -> QWidget:
@@ -926,6 +1068,7 @@ class NitroFanWindow(QMainWindow):
         cl.addWidget(tip)
         layout.addWidget(ctrl)
         layout.addStretch()
+        self._disp_btns = (self.btn_d_apply, self.btn_d_auto, self.btn_d_fix)
         return w
 
     def on_display_apply(self):
@@ -933,8 +1076,9 @@ class NitroFanWindow(QMainWindow):
         pos = self.cmb_pos.currentData() if mode == "extend" else "right"
         self.on_display(mode, pos)
 
-    def refresh_displays(self):
-        outs = list_display_outputs()
+    def refresh_displays(self, outs=None):
+        if outs is None:
+            outs = list_display_outputs()
         lines: List[str] = []
         ext_connected: Optional[str] = None
         for conn, status, card, drv in outs:
@@ -943,52 +1087,57 @@ class NitroFanWindow(QMainWindow):
             lines.append(f"{mark} {conn:<12} {status:<12} {card:<6} {drv}{tag}")
             if status == "connected" and not _is_internal_conn(conn):
                 ext_connected = conn
-        self.lbl_displays.setText("\n".join(lines) if lines else "chiqish topilmadi")
+        text = "\n".join(lines) if lines else "chiqish topilmadi"
+        if self.lbl_displays.text() != text:
+            self.lbl_displays.setText(text)
         if ext_connected:
             self.lbl_display_hint.setText(f"Tashqi ekran ULANGAN: {ext_connected}")
-            self.lbl_display_hint.setStyleSheet(f"color:{ACCENT}; font-weight:700;")
+            self._css(self.lbl_display_hint, f"color:{ACCENT}; font-weight:700;")
         else:
             self.lbl_display_hint.setText("Tashqi ekran ulanmagan")
-            self.lbl_display_hint.setStyleSheet(f"color:{MUTED};")
+            self._css(self.lbl_display_hint, f"color:{MUTED};")
 
     def on_display(self, mode: str, pos: str = "right"):
-        self._applying = True
-        ok, msg = display_action(mode, pos)
-        self._applying = False
-        self.set_status(msg, ok)
-        if not ok:
-            QMessageBox.warning(self, "Ekran", msg or "amal bajarilmadi")
-        self.refresh_displays()
+        def then(res):
+            ok, msg = res
+            self.set_status(msg, ok)
+            if not ok:
+                QMessageBox.warning(self, "Ekran", msg or "amal bajarilmadi")
+
+        self._action(display_action, mode, pos, busy=f"Ekran: {mode}…",
+                     then=then, buttons=self._disp_btns)
 
     def on_display_fix(self):
-        self.set_status("Drayver tekshirilmoqda… (parol so'ralishi mumkin)", True)
-        self._applying = True
-        ok, out = display_fix(allow_install=False)
-        self._applying = False
+        def finish(res):
+            ok, out = res
+            last = out.splitlines()[-1] if out.strip() else ("bajarildi" if ok else "xato")
+            self.set_status(last, ok)
+            QMessageBox.information(self, "Ekran — tuzatish", (out.strip()[-800:]) or "bajarildi")
 
-        # Xavfsiz bosqich paket o'rnatishni tavsiya qilsa — foydalanuvchidan
-        # aniq tasdiq so'raymiz (tizimni o'zgartiruvchi amal jimgina bajarilmaydi).
-        if "fix --yes" in out or "o'rnatilmagan" in out:
-            resp = QMessageBox.question(
-                self,
-                "Drayver o'rnatish",
-                "Kerakli drayver/paket o'rnatilmagan:\n\n"
-                + out.strip()[-600:]
-                + "\n\nHozir o'rnatilsinmi? Tizim o'zgaradi va reboot kerak "
-                "bo'lishi mumkin.",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if resp == QMessageBox.Yes:
-                self.set_status("Paket o'rnatilmoqda…", True)
-                self._applying = True
-                ok, out = display_fix(allow_install=True)
-                self._applying = False
+        def after_check(res):
+            ok, out = res
+            # Xavfsiz bosqich paket o'rnatishni tavsiya qilsa — foydalanuvchidan
+            # aniq tasdiq so'raymiz (tizimni o'zgartiruvchi amal jimgina bajarilmaydi).
+            if "fix --yes" in out or "o'rnatilmagan" in out:
+                resp = QMessageBox.question(
+                    self,
+                    "Drayver o'rnatish",
+                    "Kerakli drayver/paket o'rnatilmagan:\n\n"
+                    + out.strip()[-600:]
+                    + "\n\nHozir o'rnatilsinmi? Tizim o'zgaradi va reboot kerak "
+                    "bo'lishi mumkin.",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if resp == QMessageBox.Yes:
+                    self._action(display_fix, True, busy="Paket o'rnatilmoqda… (oyna ishlayveradi)",
+                                 then=finish, buttons=self._disp_btns)
+                    return
+            finish(res)
 
-        last = out.splitlines()[-1] if out.strip() else ("bajarildi" if ok else "xato")
-        self.set_status(last, ok)
-        QMessageBox.information(self, "Ekran — tuzatish", (out.strip()[-800:]) or "bajarildi")
-        self.refresh_displays()
+        self._action(display_fix, False,
+                     busy="Drayver tekshirilmoqda… (parol so'ralishi mumkin)",
+                     then=after_check, buttons=self._disp_btns)
 
     def _update_preview(self):
         c = self._color
@@ -1013,36 +1162,22 @@ class NitroFanWindow(QMainWindow):
             self._update_preview()
             self.on_static()
 
+    def _rgb_done(self, res):
+        ok, msg = res
+        self.set_status(msg, ok)
+
     def on_static(self):
         c = self._color
-        ok, msg = set_static_color(c.red(), c.green(), c.blue(), self.sld_bri.value())
-        self.set_status(msg, ok)
+        self._action(set_static_color, c.red(), c.green(), c.blue(), self.sld_bri.value(),
+                     busy="RGB…", then=self._rgb_done)
 
     def on_effect(self, mode: int):
         c = self._color
-        ok, msg = set_effect(
-            mode,
-            speed=self.sld_spd.value(),
-            brightness=self.sld_bri.value(),
-            r=c.red(),
-            g=c.green(),
-            b=c.blue(),
-        )
-        self.set_status(msg, ok)
+        self._action(set_effect, mode, self.sld_spd.value(), self.sld_bri.value(), 1,
+                     c.red(), c.green(), c.blue(), busy="RGB…", then=self._rgb_done)
 
     def on_rgb_off(self):
-        ok, msg = set_static_color(0, 0, 0, 0)
-        # also force brightness 0 dynamic
-        if rgb_available():
-            try:
-                payload = [0] * 16
-                payload[2] = 0
-                payload[9] = 1
-                with open(DEV_DYN, "wb") as cd:
-                    cd.write(bytes(payload))
-            except Exception:
-                pass
-        self.set_status("Klaviatura RGB o'chirildi" if ok else msg, ok)
+        self._action(rgb_off, busy="RGB…", then=self._rgb_done)
 
     def _apply_style(self):
         self.setStyleSheet(
@@ -1136,7 +1271,7 @@ class NitroFanWindow(QMainWindow):
     def set_status(self, msg: str, ok: bool = True):
         color = ACCENT if ok else HOT
         self.status_bar.setText(msg)
-        self.status_bar.setStyleSheet(f"color: {color}; font-size: 11px; padding: 2px 4px;")
+        self._css(self.status_bar, f"color: {color}; font-size: 11px; padding: 2px 4px;")
 
     def _update_model_subtitle(self):
         """Show DMI model once; non-fatal if missing."""
@@ -1156,34 +1291,66 @@ class NitroFanWindow(QMainWindow):
             self.lbl_subtitle.setText(f"{model}  ·  Kali universal ({rgb})")
             self._model_set = True
 
+    def _push_cpu_temp(self, temp: Optional[float]):
+        now = time.monotonic()
+        if temp is not None and temp > 0:
+            self._cpu_hist.append((now, temp))
+        while self._cpu_hist and now - self._cpu_hist[0][0] > CPU_ALERT_S:
+            self._cpu_hist.popleft()
+
+    def _cpu_median(self, seconds: float, min_samples: int = 1) -> Optional[float]:
+        """So'nggi `seconds` dagi o'lchovlar medianasi — qisqa sakrashlarni yutadi."""
+        now = time.monotonic()
+        vals = [t for ts, t in self._cpu_hist if now - ts <= seconds]
+        if len(vals) < min_samples:
+            return None
+        return statistics.median(vals)
+
     def refresh(self):
-        if self._applying:
+        """Holatni FON oqimida yig'adi — GUI hech qachon kutib qolmaydi.
+
+        Oldingi so'rov hali tugamagan bo'lsa (masalan nbfc xizmati band),
+        yangisi navbatga qo'yilmaydi — shunchaki keyingi tick'da qayta uriniladi.
+        """
+        if self._poll_running:
             return
-        st = fetch_status()
+        self._poll_running = True
+        gen = self._gen
+        self._bg(fetch_status, then=lambda st, g=gen: self._on_status(st, g))
+
+    def _on_status(self, st, gen: int):
+        self._poll_running = False
+        if isinstance(st, Exception):
+            self.set_status(f"Holat o'qilmadi: {st}", ok=False)
+            return
+        if gen != self._gen:
+            # Bu ma'lumot amal bajarilishidan oldin yig'ilgan — eskirgan.
+            self.refresh()
+            return
         self._update_model_subtitle()
 
         if st.service_active:
             self.badge.setText("● FAN OK")
-            self.badge.setStyleSheet(
+            self._css(self.badge,
                 f"background:{PANEL2};border:1px solid {ACCENT};border-radius:14px;"
                 f"padding:6px 12px;font-weight:700;font-size:11px;color:{ACCENT};"
             )
         else:
             self.badge.setText("● FAN OFF")
-            self.badge.setStyleSheet(
+            self._css(self.badge,
                 f"background:{PANEL2};border:1px solid {HOT};border-radius:14px;"
                 f"padding:6px 12px;font-weight:700;font-size:11px;color:{HOT};"
             )
 
         if st.rgb_ok:
             self.badge_rgb.setText("● RGB OK")
-            self.badge_rgb.setStyleSheet(
+            self._css(self.badge_rgb,
                 f"background:{PANEL2};border:1px solid {ACCENT2};border-radius:14px;"
                 f"padding:6px 12px;font-weight:700;font-size:11px;color:{ACCENT2};"
             )
         else:
             self.badge_rgb.setText("● RGB YO'Q")
-            self.badge_rgb.setStyleSheet(
+            self._css(self.badge_rgb,
                 f"background:{PANEL2};border:1px solid {HOT};border-radius:14px;"
                 f"padding:6px 12px;font-weight:700;font-size:11px;color:{HOT};"
             )
@@ -1191,7 +1358,9 @@ class NitroFanWindow(QMainWindow):
         cpu = st.cpu_temp
         if cpu is None and st.fans:
             cpu = st.fans[0].temperature
-        self.g_cpu.set_value(cpu or 0, "Package" if st.cpu_temp else "NBFC")
+        self._push_cpu_temp(cpu)
+        shown = self._cpu_median(CPU_SHOW_S)
+        self.g_cpu.set_value(shown or 0, "Package" if st.cpu_temp else "NBFC")
 
         cpu_fan = st.fans[0] if len(st.fans) > 0 else None
         gpu_fan = st.fans[1] if len(st.fans) > 1 else None
@@ -1209,7 +1378,10 @@ class NitroFanWindow(QMainWindow):
         target, auto = 0.0, False
         if cpu_fan:
             target, auto = cpu_fan.target, cpu_fan.auto
-        self.g_mode.set_value(target, "AUTO" if auto else "MANUAL")
+        mode_txt = "AUTO" if auto else "MANUAL"
+        if self._auto_boosted and not auto:
+            mode_txt = "AUTO·BOOST"  # AUTO rejim, issiqlik uchun vaqtincha 100%
+        self.g_mode.set_value(target, mode_txt)
 
         # RAM / SSD labels
         if st.mem_percent is not None:
@@ -1217,11 +1389,11 @@ class NitroFanWindow(QMainWindow):
                 f"RAM: {st.mem_percent:.0f}%  ({st.mem_used_gb:.1f}/{st.mem_total_gb:.0f} GB)"
             )
             if st.mem_percent >= 90:
-                self.lbl_ram.setStyleSheet(f"color: {HOT}; font-weight: 700;")
+                self._css(self.lbl_ram, f"color: {HOT}; font-weight: 700;")
             elif st.mem_percent >= 80:
-                self.lbl_ram.setStyleSheet(f"color: {WARN}; font-weight: 700;")
+                self._css(self.lbl_ram, f"color: {WARN}; font-weight: 700;")
             else:
-                self.lbl_ram.setStyleSheet(f"color: {MUTED};")
+                self._css(self.lbl_ram, f"color: {MUTED};")
         if st.swap_percent is not None:
             if st.swap_total_gb:
                 self.lbl_swap.setText(
@@ -1230,36 +1402,36 @@ class NitroFanWindow(QMainWindow):
             else:
                 self.lbl_swap.setText(f"Swap: {st.swap_percent:.0f}%")
             if st.swap_percent >= 50:
-                self.lbl_swap.setStyleSheet(f"color: {HOT}; font-weight: 700;")
+                self._css(self.lbl_swap, f"color: {HOT}; font-weight: 700;")
             elif st.swap_percent >= 20:
-                self.lbl_swap.setStyleSheet(f"color: {WARN}; font-weight: 700;")
+                self._css(self.lbl_swap, f"color: {WARN}; font-weight: 700;")
             else:
-                self.lbl_swap.setStyleSheet(f"color: {ACCENT}; font-weight: 700;")
+                self._css(self.lbl_swap, f"color: {ACCENT}; font-weight: 700;")
         if st.zram_percent is not None:
             ratio = f"  {st.zram_ratio:.1f}x" if st.zram_ratio else ""
             self.lbl_zram.setText(
                 f"zram: {st.zram_percent:.0f}%  ({st.zram_used_gb:.1f}/{st.zram_total_gb:.1f} GB{ratio})"
             )
             if st.zram_percent >= 80:
-                self.lbl_zram.setStyleSheet(f"color: {WARN}; font-weight: 700;")
+                self._css(self.lbl_zram, f"color: {WARN}; font-weight: 700;")
             else:
-                self.lbl_zram.setStyleSheet(f"color: {ACCENT}; font-weight: 700;")
+                self._css(self.lbl_zram, f"color: {ACCENT}; font-weight: 700;")
         else:
             self.lbl_zram.setText("zram: yo'q")
-            self.lbl_zram.setStyleSheet(f"color: {MUTED};")
+            self._css(self.lbl_zram, f"color: {MUTED};")
         if st.nvme_temp is not None:
             self.lbl_nvme.setText(f"SSD: {st.nvme_temp:.0f}°C")
             if st.nvme_temp >= 75:
-                self.lbl_nvme.setStyleSheet(f"color: {HOT}; font-weight: 700;")
+                self._css(self.lbl_nvme, f"color: {HOT}; font-weight: 700;")
             elif st.nvme_temp >= 65:
-                self.lbl_nvme.setStyleSheet(f"color: {WARN}; font-weight: 700;")
+                self._css(self.lbl_nvme, f"color: {WARN}; font-weight: 700;")
             else:
-                self.lbl_nvme.setStyleSheet(f"color: {MUTED};")
+                self._css(self.lbl_nvme, f"color: {MUTED};")
         else:
             self.lbl_nvme.setText("SSD: —")
 
         self._handle_alerts(st)
-        self.refresh_displays()
+        self.refresh_displays(st.displays)
 
         if st.error:
             self.set_status(st.error, ok=False)
@@ -1275,11 +1447,13 @@ class NitroFanWindow(QMainWindow):
         if st.swap_percent is not None and st.swap_percent >= 40:
             warnings.append(f"Swap {st.swap_percent:.0f}% — SSD zo'riqyapti")
             critical = True
-        if st.cpu_temp is not None and st.cpu_temp >= 90:
-            warnings.append(f"CPU {st.cpu_temp:.0f}°C — juda issiq")
+        # Oniy qiymat emas: 15 s davomida ko'p vaqt issiq bo'lsagina.
+        cpu_steady = self._cpu_median(CPU_ALERT_S, min_samples=5)
+        if cpu_steady is not None and cpu_steady >= CPU_HOT_C:
+            warnings.append(f"CPU {cpu_steady:.0f}°C — juda issiq")
             critical = True
-        elif st.cpu_temp is not None and st.cpu_temp >= 80:
-            warnings.append(f"CPU {st.cpu_temp:.0f}°C — issiq")
+        elif cpu_steady is not None and cpu_steady >= CPU_WARM_C:
+            warnings.append(f"CPU {cpu_steady:.0f}°C — issiq")
         if st.nvme_temp is not None and st.nvme_temp >= 75:
             warnings.append(f"SSD {st.nvme_temp:.0f}°C — xavfli issiqlik")
             critical = True
@@ -1290,40 +1464,85 @@ class NitroFanWindow(QMainWindow):
             key = "|".join(warnings)
             if critical and key != self._last_alert_key:
                 self._last_alert_key = key
-                self.set_status(warnings[0], ok=False)
-                # Auto boost fans once per alert wave
-                if not self._auto_boosted and shutil.which("nbfc"):
-                    nbfc_set_speed(100)
+                # Fanga faqat foydalanuvchi AUTO tanlagan bo'lsa tegamiz.
+                # Qo'lda tanlangan tezlik (JIM 25%, slider, MAX) hech qachon
+                # avtomatik o'zgartirilmaydi.
+                fans_auto = bool(st.fans) and all(f.auto for f in st.fans)
+                if self._auto_boosted:
+                    self._set_alert_status(warnings[0] + "  → fan 100% (AUTO)")
+                elif fans_auto and not self._boost_hold and shutil.which("nbfc"):
+                    self._gen += 1
+                    self._bg(nbfc_set_speed, 100)
                     self._auto_boosted = True
-                    self.set_status(warnings[0] + "  → fan 100%", ok=False)
+                    self._set_alert_status(warnings[0] + "  → fan 100% (AUTO)")
+                elif st.fans and not fans_auto:
+                    self._set_alert_status(warnings[0] + "  · fan qo'lda — o'zgartirilmadi")
+                else:
+                    self._set_alert_status(warnings[0])
         else:
             self.lbl_alert.setVisible(False)
             self.lbl_alert.setText("")
+            self._last_alert_key = ""
+            self._boost_hold = False
             if self._auto_boosted:
-                # cool enough — back to auto
-                nbfc_set_auto()
+                # Sovidi — foydalanuvchi tanlagan AUTO ga qaytamiz
+                # (ko'tarish faqat AUTO rejimda bo'ladi).
+                self._gen += 1
+                self._bg(nbfc_set_auto)
                 self._auto_boosted = False
-                self._last_alert_key = ""
                 self.set_status("Normal — fan AUTO", ok=True)
+                self._alert_status = ""
+            elif self._alert_status and self.status_bar.text() == self._alert_status:
+                # Sovidi — eski "juda issiq" yozuvi holat qatorida qolib ketmasin.
+                # (Boshqa xabar yozilgan bo'lsa, masalan tugma natijasi — tegmaymiz.)
+                if st.fans and all(f.auto for f in st.fans):
+                    self.set_status("Normal — fan AUTO", ok=True)
+                elif st.fans:
+                    self.set_status("Normal — fan qo'lda", ok=True)
+                else:
+                    self.set_status("Normal", ok=True)
+                self._alert_status = ""
+
+    def _set_alert_status(self, msg: str):
+        self.set_status(msg, ok=False)
+        self._alert_status = msg
+
+    def _note_user_fan_action(self):
+        """Foydalanuvchi fanni o'zi boshqardi — uning tanlovi ustun.
+
+        Ilova ko'targan 100% bekor bo'ladi (keyin AUTO ga o'zimizcha
+        qaytarmaymiz); ogohlantirish davom etsa, u tugaguncha qayta ko'tarmaymiz.
+        """
+        self._auto_boosted = False
+        if self.lbl_alert.text():
+            self._boost_hold = True
 
     def on_auto(self):
-        self._applying = True
-        ok, err = nbfc_set_auto()
-        self._applying = False
-        self.set_status("AUTO rejim" if ok else f"Xato: {err}", ok)
-        if not ok:
-            QMessageBox.warning(self, "Xato", err or "auto ishlamadi")
-        self.refresh()
+        self._note_user_fan_action()
+        # Darhol ko'rsatamiz (optimistik), haqiqiy holat keyingi poll'da keladi.
+        self.g_mode.set_value(self.g_mode.value, "AUTO")
+
+        def then(res):
+            ok, err = res
+            self.set_status("AUTO rejim" if ok else f"Xato: {err}", ok)
+            if not ok:
+                QMessageBox.warning(self, "Xato", err or "auto ishlamadi")
+
+        self._action(nbfc_set_auto, busy="AUTO yoqilmoqda…", then=then, buttons=self._fan_btns)
 
     def apply_speed(self, percent: int):
-        self._applying = True
-        ok, err = nbfc_set_speed(percent)
-        self._applying = False
+        self._note_user_fan_action()
         self.slider.setValue(percent)
-        self.set_status(f"Fan: {percent}%" if ok else f"Xato: {err}", ok)
-        if not ok:
-            QMessageBox.warning(self, "Xato", err or "set ishlamadi")
-        self.refresh()
+        self.g_mode.set_value(percent, "MANUAL")
+
+        def then(res):
+            ok, err = res
+            self.set_status(f"Fan: {percent}%" if ok else f"Xato: {err}", ok)
+            if not ok:
+                QMessageBox.warning(self, "Xato", err or "set ishlamadi")
+
+        self._action(nbfc_set_speed, percent, busy=f"Fan {percent}% …",
+                     then=then, buttons=self._fan_btns)
 
 
 def make_app_icon() -> QIcon:

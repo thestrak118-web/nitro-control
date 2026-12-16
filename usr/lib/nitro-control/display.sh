@@ -281,12 +281,28 @@ cmd_fix() {
   if [[ $has_nv -eq 1 ]]; then
     if ! lsmod | grep -q '^nvidia'; then
       echo; echo "[!] NVIDIA GPU bor, lekin nvidia moduli YUKLANMAGAN."
-      if dpkg -l nvidia-driver 2>/dev/null | grep -q '^ii'; then
-        echo "[*] nvidia-driver o'rnatilgan -> modul yuklanmoqda..."
+      # NVIDIA'ning rasmiy .run drayveri (masalan kernel uchun apt'dagi versiya
+      # juda eski bo'lganda) — apt'dagi nvidia-driver bilan TO'QNASHADI.
+      local nv_run=0
+      { command -v nvidia-uninstall >/dev/null 2>&1 || [[ -x /usr/bin/nvidia-installer ]]; } && nv_run=1
+      if modinfo nvidia >/dev/null 2>&1; then
+        echo "[*] nvidia moduli bu kernel uchun mavjud -> yuklanmoqda..."
         if modprobe nvidia 2>/dev/null && modprobe nvidia_modeset 2>/dev/null && modprobe nvidia_drm modeset=1 2>/dev/null; then
           echo "[+] nvidia moduli yuklandi."; fixed=1
         else
           echo "[x] modprobe muvaffaqiyatsiz. Tekshiring: dmesg | grep -i nvidia"
+        fi
+      elif [[ $nv_run -eq 1 ]]; then
+        echo "[!] NVIDIA .run drayveri o'rnatilgan, lekin $(uname -r) uchun modul yo'q"
+        echo "    (odatda kernel yangilangandan keyin). apt'dagi nvidia-driver O'RNATILMAYDI —"
+        echo "    u .run drayveri bilan to'qnashadi. DKMS orqali qayta yig'ilmoqda..."
+        if command -v dkms >/dev/null 2>&1 && dkms autoinstall -k "$(uname -r)" >/dev/null 2>&1 \
+           && modprobe nvidia 2>/dev/null && modprobe nvidia_modeset 2>/dev/null \
+           && modprobe nvidia_drm modeset=1 2>/dev/null; then
+          echo "[+] Modul qayta yig'ildi va yuklandi."; fixed=1
+        else
+          echo "[x] DKMS yig'a olmadi — bu kernel uchun yangiroq NVIDIA drayveri kerak."
+          echo "    Tekshiring: dkms status ; ls /var/lib/dkms/nvidia/*/build/make.log"
         fi
       else
         need_install="nvidia-driver firmware-misc-nonfree"
