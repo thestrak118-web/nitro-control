@@ -98,7 +98,7 @@ nitro-rgb -m 2 -s 3 -b 100                         # neon effect
   hot, a warning suggests AUTO. The GPU check matters because nbfc drives both fans from
   the CPU temperature: in games the GPU can heat up while the CPU stays cool.
 
-Menu entry: **Nitro Control**
+Menu entry: **Linux Control** (package and commands keep the `nitro-` names)
 
 ---
 

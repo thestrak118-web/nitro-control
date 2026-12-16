@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nitro Control — universal Kali laptop Fan + Keyboard RGB + monitor GUI."""
+"""Linux Control — universal Kali laptop Fan + Keyboard RGB + monitor GUI."""
 from __future__ import annotations
 
 import os
@@ -914,7 +914,7 @@ class ColorSwatch(QPushButton):
 class NitroFanWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Nitro Control — Fan + RGB")
+        self.setWindowTitle("Linux Control — Fan + RGB")
         self.setMinimumSize(760, 620)
         self.resize(820, 720)
         self._color = QColor(0, 230, 118)  # nitro green
@@ -1012,7 +1012,7 @@ class NitroFanWindow(QMainWindow):
         # Header
         header = QHBoxLayout()
         title_box = QVBoxLayout()
-        title = QLabel("NITRO CONTROL")
+        title = QLabel("LINUX CONTROL")
         title.setObjectName("title")
         self.lbl_subtitle = QLabel("Kali universal  ·  Fan + RGB + Monitor")
         self.lbl_subtitle.setObjectName("subtitle")
@@ -1968,7 +1968,7 @@ def main():
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
-    app.setApplicationName("Nitro Control")
+    app.setApplicationName("Linux Control")
     icon = make_app_icon()
     app.setWindowIcon(icon)
     win = NitroFanWindow()

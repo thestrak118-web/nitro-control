@@ -34,7 +34,7 @@ load_hw() {
 cmd_probe() {
   load_hw
   cat <<EOF
-=== Nitro Control — apparat aniqlash ===
+=== Linux Control — apparat aniqlash ===
 Ishlab chiqaruvchi : ${MANUFACTURER:-?}
 Model              : ${PRODUCT:-?}
 Profil             : ${PROFILE:-?}
