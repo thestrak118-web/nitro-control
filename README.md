@@ -92,6 +92,15 @@ Menu entry: **Nitro Control**
 
 ---
 
+### Fan control after sleep (3.1.2)
+
+nbfc puts the EC into manual fan mode only when its service starts. After suspend/resume
+the EC drops back to its own fan curve, so nbfc's commands stop working: the GUI shows
+`0%`, but the fan keeps spinning. A systemd sleep hook
+(`/usr/lib/systemd/system-sleep/nitro-control`) restarts `nbfc_service` after every
+resume and restores **the mode you chose** (AUTO, or the manual % per fan). Package
+upgrades no longer reset a manual speed to AUTO. Log: `journalctl -t nitro-control`.
+
 ## How detection works
 
 `/usr/lib/nitro-control/hw-detect.sh` reads DMI product name and:

@@ -53,8 +53,15 @@ EOF
       nbfc config --set "$NBFC_CONFIG" 2>/dev/null || true
       if systemctl list-unit-files nbfc_service.service &>/dev/null; then
         systemctl enable nbfc_service.service 2>/dev/null || true
-        systemctl restart nbfc_service.service 2>/dev/null || true
-        nbfc set -a 2>/dev/null || true
+        if systemctl is-active -q nbfc_service.service 2>/dev/null \
+           && [[ -x /usr/lib/nitro-control/nbfc-resume.sh ]]; then
+          # Qayta ishga tushirish (EC registrlari qayta yoziladi — masalan uyqudan keyin
+          # yo'qolgan bo'lsa), foydalanuvchi tanlagan rejim (AUTO / qo'lda N%) saqlanadi.
+          /usr/lib/nitro-control/nbfc-resume.sh --always >/dev/null 2>&1 || true
+        else
+          systemctl restart nbfc_service.service 2>/dev/null || true
+          nbfc set -a 2>/dev/null || true
+        fi
       fi
       echo " Fan config: $NBFC_CONFIG"
     else

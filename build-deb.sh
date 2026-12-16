@@ -36,7 +36,11 @@ chmod 755 "$PKG_DIR/DEBIAN/postinst" "$PKG_DIR/DEBIAN/prerm" "$PKG_DIR/DEBIAN/po
 chmod 755 "$PKG_DIR/usr/bin/nitro-fan" "$PKG_DIR/usr/bin/nitro-fan-gui"
 chmod 755 "$PKG_DIR/usr/lib/nitro-control/hw-detect.sh"
 chmod 755 "$PKG_DIR/usr/lib/nitro-control/display.sh"
+chmod 755 "$PKG_DIR/usr/lib/nitro-control/nbfc-resume.sh"
+chmod 755 "$PKG_DIR/usr/lib/systemd/system-sleep/nitro-control"
 find "$PKG_DIR/usr/share" -type f -exec chmod 644 {} \;
+# umask 002 bo'lsa papkalar 775 bo'lib qoladi — tizim papkalari 755 bo'lishi kerak
+find "$PKG_DIR" -type d -exec chmod 755 {} \;
 if [[ -f "$PKG_DIR/usr/lib/udev/rules.d/99-nitro-control.rules" ]]; then
   chmod 644 "$PKG_DIR/usr/lib/udev/rules.d/99-nitro-control.rules"
 fi
