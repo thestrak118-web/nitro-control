@@ -1969,6 +1969,9 @@ def main():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
     app.setApplicationName("Linux Control")
+    # Wayland: GNOME paneli oynani shu nom bo'yicha .desktop fayliga bog'laydi —
+    # bo'lmasa "python3" va umumiy tishli g'ildirak belgisi chiqadi.
+    app.setDesktopFileName("nitro-fan-control")
     icon = make_app_icon()
     app.setWindowIcon(icon)
     win = NitroFanWindow()

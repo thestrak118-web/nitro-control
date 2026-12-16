@@ -11,3 +11,4 @@ Terminal=false
 Categories=Utility;System;Settings;HardwareSettings;
 Keywords=linux;control;fan;cooler;nitro;acer;nbfc;temperature;rgb;keyboard;kali;laptop;
 StartupNotify=true
+StartupWMClass=nitro-fan-gui
